@@ -2,6 +2,7 @@
 #include "whip-utils.h"
 
 #include <obs.hpp>
+#include <rtc/rtp.hpp>
 
 /*
  * Sets the maximum size for a video fragment. Effective range is
@@ -28,6 +29,67 @@ const int video_nack_buffer_size = 4000;
 
 const std::string rtpHeaderExtUriMid = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const std::string rtpHeaderExtUriRid = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
+
+namespace {
+class SimulcastNackResponder : public rtc::MediaHandler {
+public:
+	void addLayer(uint32_t ssrc) { responders.try_emplace(ssrc, video_nack_buffer_size); }
+
+	void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override
+	{
+		rtc::message_vector packets;
+		for (const auto &message : messages) {
+			if (message->type != rtc::Message::Binary || message->size() < sizeof(rtc::RtpHeader)) {
+				continue;
+			}
+
+			auto header = reinterpret_cast<const rtc::RtpHeader *>(message->data());
+			auto responder = responders.find(header->ssrc());
+			if (responder != responders.end()) {
+				packets.assign(1, message);
+				responder->second.outgoing(packets, send);
+			}
+		}
+	}
+
+	void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override
+	{
+		for (const auto &message : messages) {
+			if (message->type != rtc::Message::Control) {
+				continue;
+			}
+
+			for (size_t offset = 0; message->size() - offset >= sizeof(rtc::RtcpHeader);) {
+				auto data = message->data() + offset;
+				auto header = reinterpret_cast<const rtc::RtcpHeader *>(data);
+				auto length = header->lengthInBytes();
+				if (length > message->size() - offset) {
+					break;
+				}
+				offset += length;
+
+				// Generic NACK (RTPFB, FMT=1) with at least one sequence number entry.
+				if (header->payloadType() != 205 || header->reportCount() != 1 ||
+				    length < sizeof(rtc::RtcpNack)) {
+					continue;
+				}
+
+				auto feedback = reinterpret_cast<const rtc::RtcpFbHeader *>(data);
+				auto responder = responders.find(feedback->mediaSourceSSRC());
+				if (responder != responders.end()) {
+					rtc::message_vector nack{
+						rtc::make_message(data, data + length, rtc::Message::Control)};
+					responder->second.incoming(nack, send);
+				}
+			}
+		}
+	}
+
+private:
+	// Sequence numbers can overlap across layers.
+	std::map<uint32_t, rtc::RtcpNackResponder> responders;
+};
+} // namespace
 
 WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	: output(output),
@@ -181,11 +243,18 @@ void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 	video_description.addExtMap(rtc::Description::Entry::ExtMap(1, rtpHeaderExtUriMid));
 	video_description.addExtMap(rtc::Description::Entry::ExtMap(2, rtpHeaderExtUriRid));
 
+	std::shared_ptr<rtc::MediaHandler> nack_responder;
 	if (videoLayerStates.size() >= 2) {
+		auto simulcast_nack_responder = std::make_shared<SimulcastNackResponder>();
 		std::vector<std::pair<int, std::string>> sortedRids;
 
 		for (const auto &[encoder, state] : videoLayerStates) {
 			sortedRids.push_back({std::stoi(state->rid), state->rid});
+			// libdatachannel routes incoming RTCP by the SSRCs in the media description.
+			if (state->ssrc != ssrc) {
+				video_description.addSSRC(state->ssrc, cname);
+			}
+			simulcast_nack_responder->addLayer(state->ssrc);
 		}
 
 		std::sort(sortedRids.begin(), sortedRids.end(),
@@ -194,6 +263,9 @@ void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 		for (const auto &[_, rid] : sortedRids) {
 			video_description.addRid(rid);
 		}
+		nack_responder = simulcast_nack_responder;
+	} else {
+		nack_responder = std::make_shared<rtc::RtcpNackResponder>(video_nack_buffer_size);
 	}
 
 	auto rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, video_payload_type,
@@ -237,7 +309,7 @@ void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 
 	video_sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
 	packetizer->addToChain(video_sr_reporter);
-	packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(video_nack_buffer_size));
+	packetizer->addToChain(nack_responder);
 
 	if (video_bitrate != 0) {
 		packetizer->addToChain(std::make_shared<rtc::PacingHandler>(static_cast<double>(video_bitrate * 10000),
