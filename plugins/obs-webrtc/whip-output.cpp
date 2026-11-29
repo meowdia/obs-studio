@@ -1,4 +1,5 @@
 #include "whip-output.h"
+#include "whip-service.h"
 #include "whip-utils.h"
 
 #include <obs.hpp>
@@ -187,6 +188,16 @@ bool WHIPOutput::Start()
 
 	if (!obs_output_can_begin_data_capture(output, 0)) {
 		return false;
+	}
+	for (size_t index = 0; index < MAX_OUTPUT_VIDEO_ENCODERS; index++) {
+		auto encoder = obs_output_get_video_encoder2(output, index);
+		if (!encoder) {
+			break;
+		}
+		if (!obs_encoder_active(encoder)) {
+			OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
+			WHIPService::DisableBFrames(settings);
+		}
 	}
 	if (!obs_output_initialize_encoders(output, 0)) {
 		return false;
