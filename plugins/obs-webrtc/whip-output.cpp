@@ -885,7 +885,7 @@ void WHIPOutput::StopThread(bool signal)
 	videoLayerStates.clear();
 }
 
-void WHIPOutput::Send(void *data, uintptr_t size, uint64_t duration, std::shared_ptr<rtc::Track> track,
+void WHIPOutput::Send(void *data, uintptr_t size, int64_t duration, std::shared_ptr<rtc::Track> track,
 		      std::shared_ptr<rtc::RtcpSrReporter> rtcp_sr_reporter)
 {
 	if (track == nullptr || !track->isOpen()) {
@@ -897,7 +897,7 @@ void WHIPOutput::Send(void *data, uintptr_t size, uint64_t duration, std::shared
 	auto rtp_config = rtcp_sr_reporter->rtpConfig;
 
 	// Sample time is in microseconds, we need to convert it to seconds
-	auto elapsed_seconds = double(duration) / (1000.0 * 1000.0);
+	auto elapsed_seconds = static_cast<double>(std::max<int64_t>(duration, 0)) / (1000.0 * 1000.0);
 
 	// Get elapsed time in clock rate
 	uint32_t elapsed_timestamp = rtp_config->secondsToTimestamp(elapsed_seconds);
