@@ -16,54 +16,102 @@
 ******************************************************************************/
 #pragma once
 
+#include <obs.hpp>
+#include <util/config-file.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
 struct WHIPSimulcastEncoders {
 public:
-	void Create(const char *encoderId, int rescaleFilter, int whipSimulcastTotalLayers, uint32_t outputWidth,
+	static std::string LayerKey(const char *setting, size_t layer)
+	{
+		return "WHIPSimulcast" + std::string(setting) + std::to_string(layer);
+	}
+
+	static bool ParseResolution(const char *resolution, uint32_t &width, uint32_t &height)
+	{
+		unsigned int w, h;
+		char trailing;
+		if (!resolution || std::sscanf(resolution, "%4ux%4u%c", &w, &h, &trailing) != 2 || w < 2 || w > 9998 ||
+		    w % 2 != 0 || h < 2 || h > 9998 || h % 2 != 0) {
+			return false;
+		}
+		width = w;
+		height = h;
+		return true;
+	}
+
+	bool Create(config_t *config, const char *encoderId, obs_scale_type rescaleFilter, uint32_t outputWidth,
 		    uint32_t outputHeight)
 	{
 		if (rescaleFilter == OBS_SCALE_DISABLE) {
 			rescaleFilter = OBS_SCALE_BICUBIC;
 		}
 
-		if (whipSimulcastTotalLayers <= 1) {
-			return;
+		const auto totalLayers = static_cast<uint32_t>(std::clamp<int64_t>(
+			config_get_int(config, "Stream1", "WHIPSimulcastTotalLayers"), 1, MAX_OUTPUT_VIDEO_ENCODERS));
+		if (totalLayers <= 1) {
+			return true;
 		}
 
-		auto widthStep = outputWidth / whipSimulcastTotalLayers;
-		auto heightStep = outputHeight / whipSimulcastTotalLayers;
-		std::string encoder_name = "whip_simulcast_0";
+		auto widthStep = outputWidth / totalLayers;
+		auto heightStep = outputHeight / totalLayers;
 
-		for (auto i = whipSimulcastTotalLayers - 1; i > 0; i--) {
-			uint32_t width = widthStep * i;
-			width -= width % 2;
+		for (uint32_t layer = 1; layer < totalLayers; layer++) {
+			const auto step = totalLayers - layer;
+			uint32_t width = widthStep * step / 2 * 2;
+			uint32_t height = heightStep * step / 2 * 2;
+			const char *resolution =
+				config_get_string(config, "Stream1", LayerKey("Resolution", layer).c_str());
+			ParseResolution(resolution, width, height);
 
-			uint32_t height = heightStep * i;
-			height -= height % 2;
+			const char *layerEncoder =
+				config_get_string(config, "Stream1", LayerKey("Encoder", layer).c_str());
+			if (!layerEncoder || !*layerEncoder ||
+			    obs_get_encoder_type(layerEncoder) != OBS_ENCODER_VIDEO) {
+				layerEncoder = encoderId;
+			}
 
-			encoder_name[encoder_name.size() - 1] = std::to_string(i).at(0);
+			const auto encoderName = "whip_simulcast_" + std::to_string(step);
 			auto whip_simulcast_encoder =
-				obs_video_encoder_create(encoderId, encoder_name.c_str(), nullptr, nullptr);
+				obs_video_encoder_create(layerEncoder, encoderName.c_str(), nullptr, nullptr);
 
 			if (whip_simulcast_encoder) {
 				obs_encoder_set_video(whip_simulcast_encoder, obs_get_video());
 				obs_encoder_set_scaled_size(whip_simulcast_encoder, width, height);
-				obs_encoder_set_gpu_scale_type(whip_simulcast_encoder, (obs_scale_type)rescaleFilter);
+				obs_encoder_set_gpu_scale_type(whip_simulcast_encoder, rescaleFilter);
 				whipSimulcastEncoders.push_back(whip_simulcast_encoder);
 				obs_encoder_release(whip_simulcast_encoder);
 			} else {
-				blog(LOG_WARNING,
-				     "Failed to create video streaming WHIP Simulcast encoders (BasicOutputHandler)");
+				blog(LOG_WARNING, "Failed to create WHIP simulcast encoder '%s' for layer %u",
+				     layerEncoder, layer + 1);
+				return false;
 			}
 		}
+		return true;
 	}
 
-	void Update(obs_data_t *videoSettings, int videoBitrate)
+	void Update(obs_encoder_t *primary, obs_data_t *videoSettings, int64_t videoBitrate)
 	{
-		auto bitrateStep = videoBitrate / static_cast<int>(whipSimulcastEncoders.size() + 1);
+		auto bitrateStep = videoBitrate / static_cast<int64_t>(whipSimulcastEncoders.size() + 1);
 		for (auto &whipSimulcastEncoder : whipSimulcastEncoders) {
 			videoBitrate -= bitrateStep;
-			obs_data_set_int(videoSettings, "bitrate", videoBitrate);
-			obs_encoder_update(whipSimulcastEncoder, videoSettings);
+			OBSDataAutoRelease layerSettings = obs_data_create();
+			if (strcmp(obs_encoder_get_id(primary), obs_encoder_get_id(whipSimulcastEncoder)) == 0) {
+				obs_data_apply(layerSettings, videoSettings);
+			} else {
+				obs_data_set_string(layerSettings, "rate_control", "CBR");
+				obs_data_set_int(layerSettings, "keyint_sec",
+						 obs_data_get_int(videoSettings, "keyint_sec"));
+			}
+			if (videoBitrate > 0) {
+				obs_data_set_int(layerSettings, "bitrate", videoBitrate);
+			}
+			obs_encoder_update(whipSimulcastEncoder, layerSettings);
 		}
 	}
 
@@ -78,6 +126,10 @@ public:
 	{
 		for (size_t i = 0; i < whipSimulcastEncoders.size(); i++) {
 			obs_output_set_video_encoder2(streamOutput, whipSimulcastEncoders[i], i + 1);
+		}
+		for (size_t i = whipSimulcastEncoders.size() + 1;
+		     i < MAX_OUTPUT_VIDEO_ENCODERS && obs_output_get_video_encoder2(streamOutput, i); i++) {
+			obs_output_set_video_encoder2(streamOutput, nullptr, i);
 		}
 	}
 

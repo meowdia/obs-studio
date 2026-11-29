@@ -45,6 +45,7 @@ struct BasicOutputHandler {
 	obs_sceneitem_t *vCamSourceSceneItem = nullptr;
 
 	std::unique_ptr<WHIPSimulcastEncoders> whipSimulcastEncoders;
+	bool SetupWHIPSimulcast(obs_encoder_t *primary);
 
 	std::string outputType;
 	std::string lastError;

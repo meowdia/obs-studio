@@ -203,6 +203,14 @@ private:
 
 	/* stream */
 	void InitStreamPage();
+	bool ValidateWHIPSimulcastResolutions();
+	struct WHIPSimulcastLayerWidgets {
+		QLabel *label;
+		QWidget *fields;
+		QComboBox *encoder;
+		QComboBox *resolution;
+	};
+	std::vector<WHIPSimulcastLayerWidgets> whipSimulcastLayers;
 	bool IsCustomService() const;
 	inline bool IsWHIP() const;
 	void LoadServices(bool showAll);

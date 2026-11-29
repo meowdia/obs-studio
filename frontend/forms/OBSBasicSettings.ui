@@ -2137,7 +2137,7 @@
                   </layout>
                  </item>
                  <item>
-                  <layout class="QFormLayout" name="formLayout_39">
+                  <layout class="QFormLayout" name="whipSimulcastLayersLayout">
                    <property name="fieldGrowthPolicy">
                     <enum>QFormLayout::FieldGrowthPolicy::AllNonFixedFieldsGrow</enum>
                    </property>

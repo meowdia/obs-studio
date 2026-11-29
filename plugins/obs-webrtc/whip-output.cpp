@@ -4,6 +4,8 @@
 #include <obs.hpp>
 #include <rtc/rtp.hpp>
 
+#include <utility>
+
 /*
  * Sets the maximum size for a video fragment. Effective range is
  * 576-1470, with a lower value equating to more packets created,
@@ -22,7 +24,8 @@ const char *audio_mid = "0";
 const uint8_t audio_payload_type = 111;
 
 const char *video_mid = "1";
-const uint8_t video_payload_type = 96;
+constexpr uint8_t video_payload_type = 96;
+static_assert(video_payload_type + MAX_OUTPUT_VIDEO_ENCODERS - 1 <= 127);
 
 // ~3 seconds of 8.5 Megabit video
 const int video_nack_buffer_size = 4000;
@@ -31,6 +34,27 @@ const std::string rtpHeaderExtUriMid = "urn:ietf:params:rtp-hdrext:sdes:mid";
 const std::string rtpHeaderExtUriRid = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 
 namespace {
+class VideoPacketizer : public rtc::MediaHandler {
+public:
+	explicit VideoPacketizer(std::shared_ptr<rtc::RtpPacketizationConfig> rtpConfig) : config(std::move(rtpConfig))
+	{
+	}
+
+	void add(uint8_t payloadType, std::shared_ptr<rtc::RtpPacketizer> packetizer)
+	{
+		packetizers.emplace(payloadType, std::move(packetizer));
+	}
+
+	void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override
+	{
+		packetizers.at(config->payloadType)->outgoing(messages, send);
+	}
+
+private:
+	std::shared_ptr<rtc::RtpPacketizationConfig> config;
+	std::map<uint8_t, std::shared_ptr<rtc::RtpPacketizer>> packetizers;
+};
+
 class SimulcastNackResponder : public rtc::MediaHandler {
 public:
 	void addLayer(uint32_t ssrc) { responders.try_emplace(ssrc, video_nack_buffer_size); }
@@ -124,6 +148,17 @@ bool WHIPOutput::Start()
 {
 	std::lock_guard<std::mutex> l(start_stop_mutex);
 
+	if (!obs_output_can_begin_data_capture(output, 0)) {
+		return false;
+	}
+	if (!obs_output_initialize_encoders(output, 0)) {
+		return false;
+	}
+	if (start_stop_thread.joinable()) {
+		start_stop_thread.join();
+	}
+
+	videoLayerStates.clear();
 	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
 		auto encoder = obs_output_get_video_encoder2(output, idx);
 		if (encoder == nullptr) {
@@ -137,16 +172,6 @@ bool WHIPOutput::Start()
 		videoLayerStates[encoder] = v;
 	}
 
-	if (!obs_output_can_begin_data_capture(output, 0)) {
-		return false;
-	}
-	if (!obs_output_initialize_encoders(output, 0)) {
-		return false;
-	}
-
-	if (start_stop_thread.joinable()) {
-		start_stop_thread.join();
-	}
 	start_stop_thread = std::thread(&WHIPOutput::StartThread, this);
 
 	return true;
@@ -185,6 +210,7 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 
 		rtp_config->sequenceNumber = videoLayerState->sequenceNumber;
 		rtp_config->ssrc = videoLayerState->ssrc;
+		rtp_config->payloadType = videoLayerState->payloadType;
 		rtp_config->rid = videoLayerState->rid;
 		rtp_config->timestamp = videoLayerState->rtpTimestamp;
 		int64_t duration = packet->dts_usec - videoLayerState->lastVideoTimestamp;
@@ -224,49 +250,19 @@ void WHIPOutput::ConfigureAudioTrack(std::string media_stream_id, std::string cn
 	audio_track->setMediaHandler(packetizer);
 }
 
-void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cname)
+bool WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cname)
 {
-	if (!obs_output_get_video_encoder(output)) {
+	const obs_encoder_t *primary = obs_output_get_video_encoder2(output, 0);
+	if (!primary) {
 		do_log(LOG_DEBUG, "Not configuring video track: Video encoder not assigned");
-		return;
+		return true;
 	}
 
-	auto media_stream_track_id = std::string(media_stream_id + "-video");
-	std::shared_ptr<rtc::RtpPacketizer> packetizer;
-
-	// More predictable SSRC values between audio and video
-	uint32_t ssrc = base_ssrc + 1;
-
+	const uint32_t ssrc = base_ssrc + 1;
 	rtc::Description::Video video_description(video_mid, rtc::Description::Direction::SendOnly);
-	video_description.addSSRC(ssrc, cname, media_stream_id, media_stream_track_id);
-
+	video_description.addSSRC(ssrc, cname, media_stream_id, media_stream_id + "-video");
 	video_description.addExtMap(rtc::Description::Entry::ExtMap(1, rtpHeaderExtUriMid));
 	video_description.addExtMap(rtc::Description::Entry::ExtMap(2, rtpHeaderExtUriRid));
-
-	std::shared_ptr<rtc::MediaHandler> nack_responder;
-	if (videoLayerStates.size() >= 2) {
-		auto simulcast_nack_responder = std::make_shared<SimulcastNackResponder>();
-		std::vector<std::pair<int, std::string>> sortedRids;
-
-		for (const auto &[encoder, state] : videoLayerStates) {
-			sortedRids.push_back({std::stoi(state->rid), state->rid});
-			// libdatachannel routes incoming RTCP by the SSRCs in the media description.
-			if (state->ssrc != ssrc) {
-				video_description.addSSRC(state->ssrc, cname);
-			}
-			simulcast_nack_responder->addLayer(state->ssrc);
-		}
-
-		std::sort(sortedRids.begin(), sortedRids.end(),
-			  [](const auto &a, const auto &b) { return a.first < b.first; });
-
-		for (const auto &[_, rid] : sortedRids) {
-			video_description.addRid(rid);
-		}
-		nack_responder = simulcast_nack_responder;
-	} else {
-		nack_responder = std::make_shared<rtc::RtcpNackResponder>(video_nack_buffer_size);
-	}
 
 	auto rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, video_payload_type,
 #if RTC_VERSION_MAJOR == 0 && RTC_VERSION_MINOR > 22 || RTC_VERSION_MAJOR > 0
@@ -279,38 +275,82 @@ void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 	rtp_config->ridId = 2;
 	rtp_config->mid = video_mid;
 
-	const obs_encoder_t *encoder = obs_output_get_video_encoder2(output, 0);
-	if (!encoder) {
-		return;
+	auto packetizer = std::make_shared<VideoPacketizer>(rtp_config);
+	std::map<std::string, uint8_t> codecPayloadTypes;
+	std::vector<std::shared_ptr<videoLayerState>> layers;
+	for (size_t index = 0; index < videoLayerStates.size(); index++) {
+		const auto encoder = obs_output_get_video_encoder2(output, index);
+		const auto &layer = videoLayerStates.at(encoder);
+		layers.push_back(layer);
+
+		const std::string codec = obs_encoder_get_codec(encoder);
+		const auto nextPayloadType = static_cast<uint8_t>(video_payload_type + codecPayloadTypes.size());
+		const auto [entry, inserted] = codecPayloadTypes.try_emplace(codec, nextPayloadType);
+		const auto payloadType = entry->second;
+		layer->payloadType = payloadType;
+		if (!inserted) {
+			continue;
+		}
+
+		std::shared_ptr<rtc::RtpPacketizer> codecPacketizer;
+		if (codec == "h264") {
+			video_description.addH264Codec(payloadType);
+			codecPacketizer = std::make_shared<rtc::H264RtpPacketizer>(
+				rtc::H264RtpPacketizer::Separator::StartSequence, rtp_config, MAX_VIDEO_FRAGMENT_SIZE);
+#ifdef ENABLE_HEVC
+		} else if (codec == "hevc") {
+			video_description.addH265Codec(payloadType);
+			codecPacketizer = std::make_shared<rtc::H265RtpPacketizer>(
+				rtc::H265RtpPacketizer::Separator::StartSequence, rtp_config, MAX_VIDEO_FRAGMENT_SIZE);
+#endif
+		} else if (codec == "av1") {
+			video_description.addAV1Codec(payloadType);
+			codecPacketizer = std::make_shared<rtc::AV1RtpPacketizer>(
+				rtc::AV1RtpPacketizer::Packetization::TemporalUnit, rtp_config,
+				MAX_VIDEO_FRAGMENT_SIZE);
+		} else {
+			do_log(LOG_ERROR, "Video codec not supported: %s", codec.c_str());
+			obs_output_set_last_error(output, obs_module_text("Error.SimulcastCodecsRejected"));
+			return false;
+		}
+		packetizer->add(payloadType, std::move(codecPacketizer));
 	}
 
-	OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
-	auto video_bitrate = (int)obs_data_get_int(settings, "bitrate");
+	std::shared_ptr<rtc::MediaHandler> nack_responder;
+	if (layers.size() >= 2) {
+		auto simulcast_nack_responder = std::make_shared<SimulcastNackResponder>();
+		std::string simulcast = "simulcast:send ";
+		for (const auto &layer : layers) {
+			// libdatachannel routes incoming RTCP by the SSRCs in the media description.
+			if (layer->ssrc != ssrc) {
+				video_description.addSSRC(layer->ssrc, cname);
+				simulcast += ";";
+			}
+			simulcast_nack_responder->addLayer(layer->ssrc);
 
-	const char *codec = obs_encoder_get_codec(encoder);
-	if (strcmp("h264", codec) == 0) {
-		video_description.addH264Codec(video_payload_type);
-		packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::H264RtpPacketizer::Separator::StartSequence,
-								      rtp_config, MAX_VIDEO_FRAGMENT_SIZE);
-#ifdef ENABLE_HEVC
-	} else if (strcmp("hevc", codec) == 0) {
-		video_description.addH265Codec(video_payload_type);
-		packetizer = std::make_shared<rtc::H265RtpPacketizer>(rtc::H265RtpPacketizer::Separator::StartSequence,
-								      rtp_config, MAX_VIDEO_FRAGMENT_SIZE);
-#endif
-	} else if (strcmp("av1", codec) == 0) {
-		video_description.addAV1Codec(video_payload_type);
-		packetizer = std::make_shared<rtc::AV1RtpPacketizer>(rtc::AV1RtpPacketizer::Packetization::TemporalUnit,
-								     rtp_config, MAX_VIDEO_FRAGMENT_SIZE);
+			if (codecPayloadTypes.size() == 1) {
+				video_description.addRid(layer->rid);
+			} else {
+				// The string-based addRid API in older libdatachannel lacks payload restrictions.
+				video_description.addAttribute("rid:" + layer->rid +
+							       " send pt=" + std::to_string(layer->payloadType));
+				simulcast += layer->rid;
+			}
+		}
+		if (codecPayloadTypes.size() > 1) {
+			video_description.addAttribute(std::move(simulcast));
+		}
+		nack_responder = simulcast_nack_responder;
 	} else {
-		do_log(LOG_ERROR, "Video codec not supported: %s", codec);
-		return;
+		nack_responder = std::make_shared<rtc::RtcpNackResponder>(video_nack_buffer_size);
 	}
 
 	video_sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
 	packetizer->addToChain(video_sr_reporter);
 	packetizer->addToChain(nack_responder);
 
+	OBSDataAutoRelease settings = obs_encoder_get_settings(primary);
+	auto video_bitrate = (int)obs_data_get_int(settings, "bitrate");
 	if (video_bitrate != 0) {
 		packetizer->addToChain(std::make_shared<rtc::PacingHandler>(static_cast<double>(video_bitrate * 10000),
 									    std::chrono::milliseconds(5)));
@@ -318,6 +358,7 @@ void WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 
 	video_track = peer_connection->addTrack(video_description);
 	video_track->setMediaHandler(packetizer);
+	return true;
 }
 
 /**
@@ -400,7 +441,13 @@ bool WHIPOutput::Setup()
 	}
 
 	ConfigureAudioTrack(media_stream_id, cname);
-	ConfigureVideoTrack(media_stream_id, cname);
+	if (!ConfigureVideoTrack(media_stream_id, cname)) {
+		peer_connection->close();
+		peer_connection = nullptr;
+		audio_track = nullptr;
+		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+		return false;
+	}
 
 	peer_connection->setLocalDescription();
 
@@ -622,7 +669,7 @@ bool WHIPOutput::Connect()
 	if (videoLayerStates.size() != 1) {
 		auto layersAccepted = simulcast_layers_in_answer(response);
 		if (videoLayerStates.size() != layersAccepted) {
-			do_log(LOG_ERROR, "WHIP only accepted %lu layers", layersAccepted);
+			do_log(LOG_ERROR, "WHIP only accepted %zu layers", layersAccepted);
 			displayError(std::to_string(layersAccepted).c_str(), "Error.SimulcastLayersRejected");
 			doCleanup(true);
 			return false;
@@ -630,6 +677,27 @@ bool WHIPOutput::Connect()
 	}
 
 	rtc::Description answer(response, "answer");
+	if (std::any_of(videoLayerStates.begin(), videoLayerStates.end(),
+			[](const auto &entry) { return entry.second->payloadType != video_payload_type; })) {
+		const auto &description = std::as_const(answer);
+		const rtc::Description::Media *video = nullptr;
+		for (int index = 0; index < description.mediaCount(); index++) {
+			auto entry = description.media(index);
+			auto media = std::get_if<const rtc::Description::Media *>(&entry);
+			if (media && (*media)->mid() == video_mid && !(*media)->isRemoved()) {
+				video = *media;
+				break;
+			}
+		}
+
+		if (!video || std::any_of(videoLayerStates.begin(), videoLayerStates.end(), [&](const auto &entry) {
+			    return !video->hasPayloadType(entry.second->payloadType);
+		    })) {
+			obs_output_set_last_error(output, obs_module_text("Error.SimulcastCodecsRejected"));
+			doCleanup(true);
+			return false;
+		}
+	}
 	try {
 		peer_connection->setRemoteDescription(answer);
 	} catch (const std::invalid_argument &err) {

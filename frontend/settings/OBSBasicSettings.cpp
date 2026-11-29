@@ -3865,6 +3865,10 @@ bool OBSBasicSettings::QueryChanges()
 
 bool OBSBasicSettings::QueryAllowedToClose()
 {
+	if (!ValidateWHIPSimulcastResolutions()) {
+		return false;
+	}
+
 	bool simple = (ui->outputMode->currentIndex() == 0);
 
 	bool invalidEncoder = false;

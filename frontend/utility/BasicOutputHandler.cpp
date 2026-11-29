@@ -241,10 +241,30 @@ BasicOutputHandler::BasicOutputHandler(OBSBasic *main_) : main(main_)
 	if (multitrack_enabled) {
 		multitrackVideo = make_unique<MultitrackVideoOutput>();
 	}
+}
 
-	if (config_get_int(main->Config(), "Stream1", "WHIPSimulcastTotalLayers") > 1) {
-		whipSimulcastEncoders = make_unique<WHIPSimulcastEncoders>();
+bool BasicOutputHandler::SetupWHIPSimulcast(obs_encoder_t *primary)
+{
+	whipSimulcastEncoders.reset();
+	if (strcmp(obs_output_get_id(streamOutput), "whip_output") != 0) {
+		return true;
 	}
+
+	auto config = main->Config();
+	auto video = obs_get_video();
+	auto encoders = make_unique<WHIPSimulcastEncoders>();
+	const auto scaleFilter = static_cast<obs_scale_type>(config_get_int(config, "AdvOut", "RescaleFilter"));
+	if (!encoders->Create(config, obs_encoder_get_id(primary), scaleFilter, video_output_get_width(video),
+			      video_output_get_height(video))) {
+		return false;
+	}
+
+	OBSDataAutoRelease settings = obs_encoder_get_settings(primary);
+	encoders->SetVideoFormat(obs_encoder_get_preferred_video_format(primary));
+	encoders->Update(primary, settings, obs_data_get_int(settings, "bitrate"));
+	encoders->SetStreamOutput(streamOutput);
+	whipSimulcastEncoders = std::move(encoders);
+	return true;
 }
 
 extern void log_vcam_changed(const VCamConfig &config, bool starting);

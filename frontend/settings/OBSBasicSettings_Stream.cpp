@@ -7,6 +7,7 @@
 #ifdef YOUTUBE_ENABLED
 #include <utility/YoutubeApiWrappers.hpp>
 #endif
+#include <utility/WHIPSimulcastEncoders.hpp>
 #include <widgets/OBSBasic.hpp>
 
 #include <qt-wrappers.hpp>
@@ -49,6 +50,59 @@ inline bool OBSBasicSettings::IsWHIP() const
 
 void OBSBasicSettings::InitStreamPage()
 {
+	for (int layer = 1; layer < ui->whipSimulcastTotalLayers->maximum(); layer++) {
+		auto label = new QLabel(QTStr("Basic.Settings.Stream.WHIPSimulcastLayer").arg(layer + 1));
+		auto fields = new QWidget;
+		auto layout = new QHBoxLayout(fields);
+		layout->setContentsMargins(0, 0, 0, 0);
+		auto encoder = new QComboBox(fields);
+		auto resolution = new QComboBox(fields);
+		encoder->setAccessibleName(QTStr("Basic.Settings.Output.Encoder.Video"));
+		resolution->setAccessibleName(QTStr("Basic.Settings.Video.ScaledResolution"));
+		encoder->addItem(QTStr("Basic.Settings.Stream.WHIPSimulcastPrimaryEncoder"), QString());
+		const char *id;
+		for (size_t idx = 0; obs_enum_encoder_types(idx, &id); idx++) {
+			if (obs_get_encoder_type(id) != OBS_ENCODER_VIDEO ||
+			    (obs_get_encoder_caps(id) & (OBS_ENCODER_CAP_INTERNAL | OBS_ENCODER_CAP_DEPRECATED))) {
+				continue;
+			}
+			const char *codec = obs_get_encoder_codec(id);
+			if (strcmp(codec, "h264") == 0 || strcmp(codec, "av1") == 0
+#ifdef ENABLE_HEVC
+			    || strcmp(codec, "hevc") == 0
+#endif
+			) {
+				encoder->addItem(QT_UTF8(obs_encoder_get_display_name(id)), QT_UTF8(id));
+			}
+		}
+		resolution->addItem(QTStr("Basic.Settings.Stream.WHIPSimulcastAutomaticResolution"), QString());
+		for (auto size : {"426x240", "640x360", "854x480", "960x540", "1280x720", "1600x900", "1920x1080",
+				  "2560x1440", "3840x2160", "360x640", "540x960", "720x1280", "1080x1920"}) {
+			resolution->addItem(QT_UTF8(size), QT_UTF8(size));
+		}
+		resolution->setEditable(true);
+		resolution->setInsertPolicy(QComboBox::NoInsert);
+		resolution->lineEdit()->setPlaceholderText(QStringLiteral("1280x720"));
+		layout->addWidget(encoder, 1);
+		layout->addWidget(resolution);
+		label->setBuddy(encoder);
+		ui->whipSimulcastLayersLayout->addRow(label, fields);
+		whipSimulcastLayers.push_back({label, fields, encoder, resolution});
+		connect(encoder, &QComboBox::currentIndexChanged, this, &OBSBasicSettings::Stream1Changed);
+		connect(resolution, &QComboBox::editTextChanged, this, &OBSBasicSettings::Stream1Changed);
+	}
+
+	auto updateLayerVisibility = [this](int totalLayers) {
+		for (size_t i = 0; i < whipSimulcastLayers.size(); i++) {
+			auto &layer = whipSimulcastLayers[i];
+			bool visible = static_cast<int>(i) + 1 < totalLayers;
+			layer.label->setVisible(visible);
+			layer.fields->setVisible(visible);
+		}
+	};
+	connect(ui->whipSimulcastTotalLayers, &QSpinBox::valueChanged, this, updateLayerVisibility);
+	updateLayerVisibility(ui->whipSimulcastTotalLayers->value());
+
 	ui->connectAccount2->setVisible(false);
 	ui->disconnectAccount->setVisible(false);
 	ui->bandwidthTestEnable->setVisible(false);
@@ -95,7 +149,9 @@ void OBSBasicSettings::InitStreamPage()
 void OBSBasicSettings::LoadStream1Settings()
 {
 	bool ignoreRecommended = config_get_bool(main->Config(), "Stream1", "IgnoreRecommended");
-	int whipSimulcastTotalLayers = config_get_int(main->Config(), "Stream1", "WHIPSimulcastTotalLayers");
+	const auto totalLayers = static_cast<int>(
+		std::clamp<int64_t>(config_get_int(main->Config(), "Stream1", "WHIPSimulcastTotalLayers"),
+				    ui->whipSimulcastTotalLayers->minimum(), ui->whipSimulcastTotalLayers->maximum()));
 
 	obs_service_t *service_obj = main->GetService();
 	const char *type = obs_service_get_type(service_obj);
@@ -237,11 +293,56 @@ void OBSBasicSettings::LoadStream1Settings()
 	ui->streamPage->setEnabled(!streamActive);
 
 	ui->ignoreRecommended->setChecked(ignoreRecommended);
-	ui->whipSimulcastTotalLayers->setValue(whipSimulcastTotalLayers);
+	ui->whipSimulcastTotalLayers->setValue(totalLayers);
+	for (size_t i = 0; i < whipSimulcastLayers.size(); i++) {
+		auto &layer = whipSimulcastLayers[i];
+		const size_t layerNumber = i + 1;
+		const auto encoderKey = WHIPSimulcastEncoders::LayerKey("Encoder", layerNumber);
+		const char *encoder = config_get_string(main->Config(), "Stream1", encoderKey.c_str());
+		const int index = encoder && *encoder ? layer.encoder->findData(QT_UTF8(encoder)) : 0;
+		layer.encoder->setCurrentIndex(index < 0 ? 0 : index);
+
+		const auto resolutionKey = WHIPSimulcastEncoders::LayerKey("Resolution", layerNumber);
+		const char *resolution = config_get_string(main->Config(), "Stream1", resolutionKey.c_str());
+		uint32_t width, height;
+		layer.resolution->setCurrentIndex(0);
+		if (WHIPSimulcastEncoders::ParseResolution(resolution, width, height)) {
+			layer.resolution->setEditText(QT_UTF8(resolution));
+		}
+	}
 
 	loading = false;
 
 	QMetaObject::invokeMethod(this, &OBSBasicSettings::UpdateResFPSLimits, Qt::QueuedConnection);
+}
+
+static QString WHIPSimulcastResolution(const QComboBox *combo)
+{
+	auto text = combo->currentText().trimmed();
+	return text == combo->itemText(0) ? QString() : text;
+}
+
+bool OBSBasicSettings::ValidateWHIPSimulcastResolutions()
+{
+	if (!IsWHIP()) {
+		return true;
+	}
+
+	const auto additionalLayers = static_cast<size_t>(ui->whipSimulcastTotalLayers->value() - 1);
+	for (size_t i = 0; i < additionalLayers; i++) {
+		auto combo = whipSimulcastLayers[i].resolution;
+		auto resolution = WHIPSimulcastResolution(combo);
+		uint32_t width, height;
+		if (!resolution.isEmpty() &&
+		    !WHIPSimulcastEncoders::ParseResolution(QT_TO_UTF8(resolution), width, height)) {
+			OBSMessageBox::warning(
+				this, QTStr("Basic.Settings.Stream.WHIPSimulcastLabel"),
+				QTStr("Basic.Settings.Stream.WHIPSimulcastInvalidResolution").arg(i + 2));
+			combo->setFocus();
+			return false;
+		}
+	}
+	return true;
 }
 
 #define SRT_PROTOCOL "srt"
@@ -341,8 +442,24 @@ void OBSBasicSettings::SaveStream1Settings()
 
 	SaveCheckBox(ui->ignoreRecommended, "Stream1", "IgnoreRecommended");
 
-	auto oldWHIPSimulcastTotalLayers = config_get_int(main->Config(), "Stream1", "WHIPSimulcastTotalLayers");
 	SaveSpinBox(ui->whipSimulcastTotalLayers, "Stream1", "WHIPSimulcastTotalLayers");
+	for (size_t i = 0; i < whipSimulcastLayers.size(); i++) {
+		auto &layer = whipSimulcastLayers[i];
+		const size_t layerNumber = i + 1;
+		if (layer.encoder->property("changed").toBool()) {
+			const auto key = WHIPSimulcastEncoders::LayerKey("Encoder", layerNumber);
+			SaveComboData(layer.encoder, "Stream1", key.c_str());
+		}
+		if (layer.resolution->property("changed").toBool()) {
+			auto resolution = WHIPSimulcastResolution(layer.resolution);
+			uint32_t width, height;
+			if (resolution.isEmpty() ||
+			    WHIPSimulcastEncoders::ParseResolution(QT_TO_UTF8(resolution), width, height)) {
+				const auto key = WHIPSimulcastEncoders::LayerKey("Resolution", layerNumber);
+				config_set_string(main->Config(), "Stream1", key.c_str(), QT_TO_UTF8(resolution));
+			}
+		}
+	}
 
 	auto oldMultitrackVideoSetting = config_get_bool(main->Config(), "Stream1", "EnableMultitrackVideo");
 
@@ -372,8 +489,7 @@ void OBSBasicSettings::SaveStream1Settings()
 	SaveText(ui->multitrackVideoConfigOverride, "Stream1", "MultitrackVideoConfigOverride");
 	SaveComboData(ui->multitrackVideoAdditionalCanvas, "Stream1", "MultitrackExtraCanvas");
 
-	if (oldMultitrackVideoSetting != ui->enableMultitrackVideo->isChecked() ||
-	    oldWHIPSimulcastTotalLayers != ui->whipSimulcastTotalLayers->value()) {
+	if (oldMultitrackVideoSetting != ui->enableMultitrackVideo->isChecked()) {
 		main->ResetOutputs();
 	}
 

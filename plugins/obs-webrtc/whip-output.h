@@ -19,6 +19,7 @@ struct videoLayerState {
 	uint32_t rtpTimestamp;
 	int64_t lastVideoTimestamp;
 	uint32_t ssrc;
+	uint8_t payloadType;
 	std::string rid;
 };
 
@@ -37,7 +38,7 @@ public:
 
 private:
 	void ConfigureAudioTrack(std::string media_stream_id, std::string cname);
-	void ConfigureVideoTrack(std::string media_stream_id, std::string cname);
+	bool ConfigureVideoTrack(std::string media_stream_id, std::string cname);
 	bool Init();
 	bool Setup();
 	bool Connect();

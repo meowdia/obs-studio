@@ -79,12 +79,6 @@ void SimpleOutput::LoadStreamingPreset_Lossy(const char *encoderId)
 	}
 	obs_encoder_release(videoStreaming);
 
-	if (whipSimulcastEncoders != nullptr) {
-		whipSimulcastEncoders->Create(encoderId, config_get_int(main->Config(), "AdvOut", "RescaleFilter"),
-					      config_get_int(main->Config(), "Stream1", "WHIPSimulcastTotalLayers"),
-					      video_output_get_width(obs_get_video()),
-					      video_output_get_height(obs_get_video()));
-	}
 }
 
 /* mistakes have been made to lead us to this. */
@@ -377,7 +371,7 @@ void SimpleOutput::Update()
 	obs_encoder_update(audioArchive, audioSettings);
 
 	if (whipSimulcastEncoders != nullptr) {
-		whipSimulcastEncoders->Update(videoSettings, videoBitrate);
+		whipSimulcastEncoders->Update(videoStreaming, videoSettings, videoBitrate);
 	}
 }
 
@@ -665,8 +659,8 @@ std::shared_future<void> SimpleOutput::SetupStreaming(obs_service_t *service, Se
 		}
 
 		obs_output_set_video_encoder(streamOutput, videoStreaming);
-		if (whipSimulcastEncoders != nullptr) {
-			whipSimulcastEncoders->SetStreamOutput(streamOutput);
+		if (!SetupWHIPSimulcast(videoStreaming)) {
+			return false;
 		}
 		obs_output_set_audio_encoder(streamOutput, audioStreaming, 0);
 		obs_output_set_service(streamOutput, service);
