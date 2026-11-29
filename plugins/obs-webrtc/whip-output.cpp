@@ -20,7 +20,6 @@ const char signaling_media_id_valid_char[] = "0123456789"
 
 const std::string user_agent = generate_user_agent();
 
-const char *audio_mid = "0";
 const uint8_t audio_payload_type = 111;
 
 const char *video_mid = "1";
@@ -165,12 +164,10 @@ WHIPOutput::WHIPOutput(obs_data_t *, obs_output_t *output)
 	  start_stop_thread(),
 	  base_ssrc(generate_random_u32()),
 	  peer_connection(nullptr),
-	  audio_track(nullptr),
 	  video_track(nullptr),
 	  total_bytes_sent(0),
 	  connect_time_ms(0),
-	  start_time_ns(0),
-	  last_audio_timestamp(0)
+	  start_time_ns(0)
 {
 }
 
@@ -235,10 +232,18 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 		return;
 	}
 
-	if (audio_track && packet->type == OBS_ENCODER_AUDIO) {
-		int64_t duration = packet->dts_usec - last_audio_timestamp;
-		Send(packet->data, packet->size, duration, audio_track, audio_sr_reporter);
-		last_audio_timestamp = packet->dts_usec;
+	if (packet->type == OBS_ENCODER_AUDIO) {
+		auto tracks = std::atomic_load(&audio_tracks);
+		if (!tracks || packet->track_idx >= tracks->size()) {
+			return;
+		}
+		auto &audio = (*tracks)[packet->track_idx];
+		if (!audio.track) {
+			return;
+		}
+		int64_t duration = packet->dts_usec - audio.last_timestamp;
+		Send(packet->data, packet->size, duration, audio.track, audio.sr_reporter);
+		audio.last_timestamp = packet->dts_usec;
 	} else if (video_track && packet->type == OBS_ENCODER_VIDEO) {
 		auto rtp_config = video_sr_reporter->rtpConfig;
 		auto videoLayerState = videoLayerStates[packet->encoder];
@@ -263,31 +268,37 @@ void WHIPOutput::Data(struct encoder_packet *packet)
 	}
 }
 
-void WHIPOutput::ConfigureAudioTrack(std::string media_stream_id, std::string cname)
+void WHIPOutput::ConfigureAudioTracks(std::string media_stream_id, std::string cname)
 {
-	if (!obs_output_get_audio_encoder(output, 0)) {
-		do_log(LOG_DEBUG, "Not configuring audio track: Audio encoder not assigned");
-		return;
+	auto tracks = std::make_shared<AudioTracks>();
+	for (uint32_t index = 0; index < tracks->size(); index++) {
+		if (!obs_output_get_audio_encoder(output, index)) {
+			continue;
+		}
+
+		auto track_id = media_stream_id + "-audio";
+		if (index != 0) {
+			track_id += "-" + std::to_string(index);
+		}
+		// Keep MID 1 and SSRCs above base_ssrc assigned to video.
+		auto mid = std::to_string(index == 0 ? 0 : index + 1);
+		uint32_t ssrc = base_ssrc - index;
+
+		rtc::Description::Audio description(mid, rtc::Description::Direction::SendOnly);
+		description.addOpusCodec(audio_payload_type);
+		description.addSSRC(ssrc, cname, media_stream_id, track_id);
+
+		auto &audio = (*tracks)[index];
+		audio.track = peer_connection->addTrack(description);
+		auto rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(
+			ssrc, cname, audio_payload_type, rtc::OpusRtpPacketizer::DefaultClockRate);
+		auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(rtp_config);
+		audio.sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
+		packetizer->addToChain(audio.sr_reporter);
+		packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+		audio.track->setMediaHandler(packetizer);
 	}
-
-	auto media_stream_track_id = std::string(media_stream_id + "-audio");
-
-	uint32_t ssrc = base_ssrc;
-
-	rtc::Description::Audio audio_description(audio_mid, rtc::Description::Direction::SendOnly);
-	audio_description.addOpusCodec(audio_payload_type);
-	audio_description.addSSRC(ssrc, cname, media_stream_id, media_stream_track_id);
-	audio_track = peer_connection->addTrack(audio_description);
-
-	auto rtp_config = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, cname, audio_payload_type,
-									rtc::OpusRtpPacketizer::DefaultClockRate);
-	auto packetizer = std::make_shared<rtc::OpusRtpPacketizer>(rtp_config);
-	audio_sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
-	auto nack_responder = std::make_shared<rtc::RtcpNackResponder>();
-
-	packetizer->addToChain(audio_sr_reporter);
-	packetizer->addToChain(nack_responder);
-	audio_track->setMediaHandler(packetizer);
+	std::atomic_store(&audio_tracks, std::move(tracks));
 }
 
 bool WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cname)
@@ -483,11 +494,11 @@ bool WHIPOutput::Setup()
 		cname += signaling_media_id_valid_char[rand() % (sizeof(signaling_media_id_valid_char) - 1)];
 	}
 
-	ConfigureAudioTrack(media_stream_id, cname);
+	ConfigureAudioTracks(media_stream_id, cname);
 	if (!ConfigureVideoTrack(media_stream_id, cname)) {
 		peer_connection->close();
 		peer_connection = nullptr;
-		audio_track = nullptr;
+		std::atomic_store(&audio_tracks, std::shared_ptr<AudioTracks>{});
 		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
 		return false;
 	}
@@ -784,7 +795,7 @@ void WHIPOutput::StartThread()
 	if (!Connect()) {
 		peer_connection->close();
 		peer_connection = nullptr;
-		audio_track = nullptr;
+		std::atomic_store(&audio_tracks, std::shared_ptr<AudioTracks>{});
 		video_track = nullptr;
 		return;
 	}
@@ -849,7 +860,7 @@ void WHIPOutput::StopThread(bool signal)
 	if (peer_connection != nullptr) {
 		peer_connection->close();
 		peer_connection = nullptr;
-		audio_track = nullptr;
+		std::atomic_store(&audio_tracks, std::shared_ptr<AudioTracks>{});
 		video_track = nullptr;
 	}
 
@@ -871,7 +882,6 @@ void WHIPOutput::StopThread(bool signal)
 	total_bytes_sent = 0;
 	connect_time_ms = 0;
 	start_time_ns = 0;
-	last_audio_timestamp = 0;
 	videoLayerStates.clear();
 }
 

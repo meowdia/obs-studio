@@ -281,7 +281,7 @@ inline bool AdvancedOutput::allowsMultiTrack()
 		return false;
 	}
 	return astrcmpi_n(protocol, SRT_PROTOCOL, strlen(SRT_PROTOCOL)) == 0 ||
-	       astrcmpi_n(protocol, RIST_PROTOCOL, strlen(RIST_PROTOCOL)) == 0;
+	       astrcmpi_n(protocol, RIST_PROTOCOL, strlen(RIST_PROTOCOL)) == 0 || astrcmpi(protocol, "WHIP") == 0;
 }
 
 inline void AdvancedOutput::SetupStreaming()
@@ -679,16 +679,20 @@ std::shared_future<void> AdvancedOutput::SetupStreaming(obs_service_t *service,
 		if (!SetupWHIPSimulcast(videoStreaming)) {
 			return false;
 		}
-		obs_output_set_audio_encoder(streamOutput, streamAudioEnc, 0);
 
 		if (!is_multitrack_output) {
 			obs_output_set_audio_encoder(streamOutput, streamAudioEnc, 0);
 		} else {
-			int idx = 0;
+			size_t idx = 0;
 			for (int i = 0; i < MAX_AUDIO_MIXES; i++) {
 				if ((multiTrackAudioMixes & (1 << i)) != 0) {
 					obs_output_set_audio_encoder(streamOutput, streamTrack[i], idx);
 					idx++;
+				}
+			}
+			for (; idx < MAX_OUTPUT_AUDIO_ENCODERS; idx++) {
+				if (obs_output_get_audio_encoder(streamOutput, idx)) {
+					obs_output_set_audio_encoder(streamOutput, nullptr, idx);
 				}
 			}
 		}

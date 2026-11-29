@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include <algorithm>
+#include <array>
 
 #include <rtc/rtc.hpp>
 
@@ -37,7 +38,7 @@ public:
 	inline int GetConnectTime() { return connect_time_ms; }
 
 private:
-	void ConfigureAudioTrack(std::string media_stream_id, std::string cname);
+	void ConfigureAudioTracks(std::string media_stream_id, std::string cname);
 	bool ConfigureVideoTrack(std::string media_stream_id, std::string cname);
 	bool Init();
 	bool Setup();
@@ -62,9 +63,14 @@ private:
 
 	uint32_t base_ssrc;
 	std::shared_ptr<rtc::PeerConnection> peer_connection;
-	std::shared_ptr<rtc::Track> audio_track;
+	struct AudioTrack {
+		std::shared_ptr<rtc::Track> track;
+		std::shared_ptr<rtc::RtcpSrReporter> sr_reporter;
+		int64_t last_timestamp = 0;
+	};
+	using AudioTracks = std::array<AudioTrack, MAX_OUTPUT_AUDIO_ENCODERS>;
+	std::shared_ptr<AudioTracks> audio_tracks;
 	std::shared_ptr<rtc::Track> video_track;
-	std::shared_ptr<rtc::RtcpSrReporter> audio_sr_reporter;
 	std::shared_ptr<rtc::RtcpSrReporter> video_sr_reporter;
 
 	std::map<obs_encoder_t *, std::shared_ptr<videoLayerState>> videoLayerStates;
@@ -72,7 +78,6 @@ private:
 	std::atomic<size_t> total_bytes_sent;
 	std::atomic<int> connect_time_ms;
 	int64_t start_time_ns;
-	int64_t last_audio_timestamp;
 };
 
 void register_whip_output();
