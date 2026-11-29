@@ -1294,6 +1294,8 @@ bool nvenc_encode_base(struct nvenc_data *enc, struct nv_bitstream *bs, void *pi
 	params.inputPitch = enc->cx;
 	params.outputBitstream = bs->ptr;
 	params.frameIdx = (uint32_t)pts;
+	if (obs_encoder_consume_keyframe_request(enc->encoder))
+		params.encodePicFlags |= NV_ENC_PIC_FLAG_FORCEIDR;
 
 	if (enc->non_texture) {
 		params.bufferFmt = enc->surface_format;

@@ -80,6 +80,7 @@ public:
 	bool UpdateParams(qsv_param_t *pParams);
 	void AddROI(mfxU32 left, mfxU32 top, mfxU32 right, mfxU32 bottom, mfxI16 delta);
 	void ClearROI();
+	void SetKeyframe(bool force);
 
 protected:
 	mfxStatus InitParams(qsv_param_t *pParams, enum qsv_codec codec);

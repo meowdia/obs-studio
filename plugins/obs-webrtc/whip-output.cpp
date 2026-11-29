@@ -55,6 +55,46 @@ private:
 	std::map<uint8_t, std::shared_ptr<rtc::RtpPacketizer>> packetizers;
 };
 
+class VideoPliHandler : public rtc::MediaHandler {
+public:
+	void addLayer(uint32_t ssrc, obs_encoder_t *encoder) { encoders.emplace(ssrc, OBSGetWeakRef(encoder)); }
+
+	void incoming(rtc::message_vector &messages, const rtc::message_callback &) override
+	{
+		for (const auto &message : messages) {
+			if (message->type != rtc::Message::Control) {
+				continue;
+			}
+
+			for (size_t offset = 0; message->size() - offset >= sizeof(rtc::RtcpHeader);) {
+				auto data = message->data() + offset;
+				auto header = reinterpret_cast<const rtc::RtcpHeader *>(data);
+				auto length = header->lengthInBytes();
+				if (length > message->size() - offset) {
+					break;
+				}
+				offset += length;
+
+				// Picture Loss Indication (PSFB, FMT=1).
+				if (header->payloadType() != 206 || header->reportCount() != 1 ||
+				    length < sizeof(rtc::RtcpFbHeader)) {
+					continue;
+				}
+
+				auto feedback = reinterpret_cast<const rtc::RtcpFbHeader *>(data);
+				auto layer = encoders.find(feedback->mediaSourceSSRC());
+				if (layer != encoders.end()) {
+					OBSEncoderAutoRelease encoder = obs_weak_encoder_get_encoder(layer->second);
+					obs_encoder_request_keyframe(encoder);
+				}
+			}
+		}
+	}
+
+private:
+	std::map<uint32_t, OBSWeakEncoder> encoders;
+};
+
 class SimulcastNackResponder : public rtc::MediaHandler {
 public:
 	void addLayer(uint32_t ssrc) { responders.try_emplace(ssrc, video_nack_buffer_size); }
@@ -276,12 +316,14 @@ bool WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 	rtp_config->mid = video_mid;
 
 	auto packetizer = std::make_shared<VideoPacketizer>(rtp_config);
+	auto pli_handler = std::make_shared<VideoPliHandler>();
 	std::map<std::string, uint8_t> codecPayloadTypes;
 	std::vector<std::shared_ptr<videoLayerState>> layers;
 	for (size_t index = 0; index < videoLayerStates.size(); index++) {
 		const auto encoder = obs_output_get_video_encoder2(output, index);
 		const auto &layer = videoLayerStates.at(encoder);
 		layers.push_back(layer);
+		pli_handler->addLayer(layer->ssrc, encoder);
 
 		const std::string codec = obs_encoder_get_codec(encoder);
 		const auto nextPayloadType = static_cast<uint8_t>(video_payload_type + codecPayloadTypes.size());
@@ -348,6 +390,7 @@ bool WHIPOutput::ConfigureVideoTrack(std::string media_stream_id, std::string cn
 	video_sr_reporter = std::make_shared<rtc::RtcpSrReporter>(rtp_config);
 	packetizer->addToChain(video_sr_reporter);
 	packetizer->addToChain(nack_responder);
+	packetizer->addToChain(pli_handler);
 
 	OBSDataAutoRelease settings = obs_encoder_get_settings(primary);
 	auto video_bitrate = (int)obs_data_get_int(settings, "bitrate");

@@ -971,6 +971,12 @@ void QSV_Encoder_Internal::AddROI(mfxU32 left, mfxU32 top, mfxU32 right, mfxU32 
 	m_ctrl.NumExtParam = (mfxU16)m_extbuf.size();
 }
 
+void QSV_Encoder_Internal::SetKeyframe(bool force)
+{
+	constexpr mfxU16 keyframe = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+	m_ctrl.FrameType = force ? keyframe : static_cast<mfxU16>(MFX_FRAMETYPE_UNKNOWN);
+}
+
 void QSV_Encoder_Internal::ClearROI()
 {
 	m_roi.NumROI = 0;

@@ -1211,6 +1211,7 @@ static bool obs_qsv_encode(void *data, struct encoder_frame *frame, struct encod
 	if (obs_encoder_has_roi(obsqsv->encoder))
 		obs_qsv_setup_rois(obsqsv);
 
+	qsv_encoder_set_keyframe(obsqsv->context, frame && obs_encoder_consume_keyframe_request(obsqsv->encoder));
 	// FIXME: remove null check from the top of this function
 	// if we actually do expect null frames to complete output.
 	if (frame)
@@ -1269,6 +1270,7 @@ static bool obs_qsv_encode_tex(void *data, struct encoder_texture *tex, int64_t 
 	if (obs_encoder_has_roi(obsqsv->encoder))
 		obs_qsv_setup_rois(obsqsv);
 
+	qsv_encoder_set_keyframe(obsqsv->context, obs_encoder_consume_keyframe_request(obsqsv->encoder));
 	ret = qsv_encoder_encode_tex(obsqsv->context, qsvPTS, (void *)tex, lock_key, next_key, &pBS);
 
 	if (ret < 0) {

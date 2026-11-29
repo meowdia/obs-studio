@@ -1151,7 +1151,16 @@ static bool vt_encode(void *data, struct encoder_frame *frame, struct encoder_pa
 		goto fail;
 	}
 
-	code = VTCompressionSessionEncodeFrame(enc->session, pixbuf, pts, dur, NULL, pixbuf, NULL);
+	CFDictionaryRef frame_properties = NULL;
+	if (obs_encoder_consume_keyframe_request(enc->encoder)) {
+		const void *key = kVTEncodeFrameOptionKey_ForceKeyFrame;
+		const void *value = kCFBooleanTrue;
+		frame_properties = CFDictionaryCreate(kCFAllocatorDefault, &key, &value, 1,
+						      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	code = VTCompressionSessionEncodeFrame(enc->session, pixbuf, pts, dur, frame_properties, pixbuf, NULL);
+	if (frame_properties)
+		CFRelease(frame_properties);
 	if (code != noErr) {
 		goto fail;
 	}

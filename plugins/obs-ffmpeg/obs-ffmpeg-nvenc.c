@@ -164,6 +164,7 @@ static bool nvenc_update(struct nvenc_encoder *enc, obs_data_t *settings, bool p
 	av_opt_set_int(enc->ffve.context->priv_data, "gpu", gpu, 0);
 
 	av_opt_set_int(enc->ffve.context->priv_data, "no-scenecut", disable_scenecut, 0);
+	av_opt_set_int(enc->ffve.context->priv_data, "forced-idr", 1, 0);
 
 	// This is ugly but ffmpeg wipes priv_data on error and we need
 	// to know this to show a proper error message.

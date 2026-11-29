@@ -2296,6 +2296,12 @@ EXPORT obs_encoder_t *obs_encoder_get_ref(obs_encoder_t *encoder);
 EXPORT obs_weak_encoder_t *obs_encoder_get_weak_encoder(obs_encoder_t *encoder);
 EXPORT obs_encoder_t *obs_weak_encoder_get_encoder(obs_weak_encoder_t *weak);
 
+/** Requests a keyframe on the next input frame for encoders that support it. */
+EXPORT void obs_encoder_request_keyframe(obs_encoder_t *encoder);
+
+/** Encoder implementations consume a pending request when submitting an input frame. */
+EXPORT bool obs_encoder_consume_keyframe_request(obs_encoder_t *encoder);
+
 EXPORT bool obs_weak_encoder_references_encoder(obs_weak_encoder_t *weak, obs_encoder_t *encoder);
 
 EXPORT void obs_encoder_set_name(obs_encoder_t *encoder, const char *name);

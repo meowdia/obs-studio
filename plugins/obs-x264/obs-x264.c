@@ -786,8 +786,9 @@ static bool obs_x264_encode(void *data, struct encoder_frame *frame, struct enco
 	if (!frame || !packet || !received_packet)
 		return false;
 
-	if (frame)
-		init_pic_data(obsx264, &pic, frame);
+	init_pic_data(obsx264, &pic, frame);
+	if (obs_encoder_consume_keyframe_request(obsx264->encoder))
+		pic.i_type = X264_TYPE_IDR;
 
 	if (obs_encoder_has_roi(obsx264->encoder))
 		add_roi(obsx264, &pic);

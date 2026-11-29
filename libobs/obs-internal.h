@@ -1399,6 +1399,7 @@ struct obs_encoder {
 
 	volatile bool active;
 	volatile bool paused;
+	volatile bool keyframe_requested;
 	bool initialized;
 
 	/* indicates ownership of the info.id buffer */

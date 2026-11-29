@@ -744,7 +744,7 @@ static void amf_encode_base(amf_base *enc, AMFSurface *amf_surf, encoder_packet 
 	/* -------------------------------------- */
 	/* Force an IDR or Key frame if signalled */
 
-	if (enc->force_idr) {
+	if (obs_encoder_consume_keyframe_request(enc->encoder) || enc->force_idr) {
 		enc->force_idr = false;
 		switch (enc->codec) {
 		case amf_codec_type::AVC:

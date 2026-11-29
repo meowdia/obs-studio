@@ -699,6 +699,7 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 	if (encoder->orig_info.type == OBS_ENCODER_AUDIO)
 		intitialize_audio_encoder(encoder);
 
+	os_atomic_store_bool(&encoder->keyframe_requested, false);
 	encoder->initialized = true;
 	return true;
 }
@@ -892,6 +893,17 @@ void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, voi
 	}
 
 	pthread_mutex_unlock(&encoder->init_mutex);
+}
+
+void obs_encoder_request_keyframe(obs_encoder_t *encoder)
+{
+	if (encoder && encoder->info.type == OBS_ENCODER_VIDEO)
+		os_atomic_store_bool(&encoder->keyframe_requested, true);
+}
+
+bool obs_encoder_consume_keyframe_request(obs_encoder_t *encoder)
+{
+	return encoder && os_atomic_exchange_bool(&encoder->keyframe_requested, false);
 }
 
 const char *obs_encoder_get_codec(const obs_encoder_t *encoder)

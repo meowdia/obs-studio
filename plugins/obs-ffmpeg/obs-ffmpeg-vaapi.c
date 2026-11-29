@@ -634,6 +634,8 @@ static bool vaapi_encode_internal(struct vaapi_encoder *enc, AVFrame *frame, str
 	int got_packet;
 	int ret;
 
+	frame->pict_type = obs_encoder_consume_keyframe_request(enc->encoder) ? AV_PICTURE_TYPE_I
+									      : AV_PICTURE_TYPE_NONE;
 	ret = avcodec_send_frame(enc->context, frame);
 	if (ret == 0 || ret == AVERROR(EAGAIN))
 		ret = avcodec_receive_packet(enc->context, enc->packet);
